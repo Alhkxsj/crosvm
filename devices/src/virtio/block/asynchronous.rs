@@ -819,6 +819,8 @@ impl BlockAsync {
                     .checked_shl(u32::from(SECTOR_SHIFT))
                     .ok_or(ExecuteError::OutOfRange)?;
                 check_range(offset, data_len as u64, disk_size)?;
+                #[cfg(feature = "gzvm-trace")]
+                eprintln!("XNJ_READ {sector} {data_len}");
                 let disk_image = &disk_state.disk_image;
                 writer
                     .write_all_from_at_fut(&**disk_image, data_len, offset)

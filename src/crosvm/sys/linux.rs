@@ -4534,6 +4534,33 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         }
     };
 
+    // Optional 720p bring-up snapshots. Never overwrite files in the VM directory.
+    #[cfg(all(target_arch = "aarch64", feature = "gzvm-trace"))]
+    if std::env::var("XNJ_TEST_DISPLAY").as_deref() == Ok("1") {
+        use vm_memory::MemoryRegionPurpose;
+        const SIZE: usize = 1280 * 720 * 4;
+        let mem = linux.vm.get_memory().clone();
+        let addr = mem
+            .regions()
+            .find(|r| {
+                r.options.purpose == MemoryRegionPurpose::SharedFramebuffer && r.size >= SIZE
+            })
+            .map(|r| r.guest_addr);
+        if let Some(addr) = addr {
+            std::thread::spawn(move || {
+                let mut pixels = vec![0u8; SIZE];
+                for i in 0..8 {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    if mem.read_exact_at_addr(&mut pixels, addr).is_err() {
+                        break;
+                    }
+                    if let Ok(mut out) = std::fs::File::create_new(format!("display-{i}.bgra")) {
+                        let _ = std::io::Write::write_all(&mut out, &pixels);
+                    }
+                }
+            });
+        }
+    }
     // If simplefb and a display backend are configured, spawn a bridge thread that polls guest
     // memory and pushes frames to that display -- VNC, or the Android Surface from the display
     // service when one is configured (the bridge itself is backend-agnostic).

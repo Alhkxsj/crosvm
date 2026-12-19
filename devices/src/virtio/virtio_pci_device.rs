@@ -923,6 +923,10 @@ impl PciDevice for VirtioPciDevice {
     }
 
     fn write_bar(&mut self, bar_index: usize, offset: u64, data: &[u8]) {
+        #[cfg(feature = "gzvm-trace")]
+        if offset < 256 {
+            eprintln!("XNJ_CFG {bar_index} {offset:x} {data:x?}");
+        }
         let was_suspended = self.is_device_suspended();
         let driver_reset_write = bar_index == self.settings_bar
             && offset == COMMON_CONFIG_BAR_OFFSET + 0x14

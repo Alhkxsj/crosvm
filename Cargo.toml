@@ -270,6 +270,8 @@ media = ["devices/media"]
 
 ## Enables the use of the GenieZone hypervisor
 geniezone = ["devices/geniezone", "hypervisor/geniezone"]
+# Opt-in local diagnostics, independent of the Cargo optimization profile.
+gzvm-trace = ["geniezone", "devices/gzvm-trace"]
 
 ## Enables the use of the Gunyah hypervisor
 gunyah = ["devices/gunyah", "hypervisor/gunyah"]

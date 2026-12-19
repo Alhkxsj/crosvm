@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# WSL cross-build with the existing ARM64 sysroot, pkg-config wrapper and offline cache.
+# normal and trace use the same Cargo dev profile. Only trace includes the probes.
+set -euo pipefail
+mode=${1:-normal}
+features=geniezone,gunyah,audio,qcow,libaaudio_stub
+case "$mode" in
+    normal) name=crosvm-arm64 ;;
+    trace) name=crosvm-arm64-trace; features+=,gzvm-trace ;;
+    *) echo "Usage: $0 [normal|trace]" >&2; exit 2 ;;
+esac
+root=$(cd "$(dirname "$0")/.." && pwd)
+B=$HOME/xnj-build
+mkdir -p "$B/bin"
+exec 9>"$B/.build-gzvm.lock"
+flock 9
+# Cargo resolves local dependencies into a different lockfile. Isolate that write.
+stage=$(mktemp -d "$B/gzvm.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/crosvm"
+ln -s "$root/../minijail" "$stage/minijail"
+tar -C "$root" --exclude='./target' --exclude='./.git' -cf - . | tar -C "$stage/crosvm" -xf -
+cd "$stage/crosvm"
+export LDFLAGS="-L$HOME/xnj-build/arm/sys/usr/lib/aarch64-linux-gnu"
+export PATH=$B:/usr/lib/rust-1.91/bin:$PATH
+export CARGO_HOME=$B/cargo-home CARGO_TARGET_DIR=$B/cargo CARGO_PROFILE_DEV_DEBUG=0
+export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="--sysroot=$B/arm/sys/usr/lib/rust-1.91 -Lnative=$B/arm/sys/usr/lib/aarch64-linux-gnu"
+cargo rustc --bin crosvm -j 3 --offline --target aarch64-unknown-linux-gnu \
+    -p crosvm --no-default-features --features "$features" -- -C linker=aarch64-linux-gnu-gcc
+aarch64-linux-gnu-strip -o "$stage/$name" "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/debug/crosvm"
+for marker in XNJ_READ XNJ_CFG XNJ_TEST_DISPLAY; do
+    found=normal
+    if grep -aqF "$marker" "$stage/$name"; then found=trace; fi
+    if [[ $found != "$mode" ]]; then
+        echo "Unexpected $marker state in $mode build" >&2
+        exit 1
+    fi
+done
+mv -f "$stage/$name" "$B/bin/$name"
+sha256sum "$B/bin/$name"
