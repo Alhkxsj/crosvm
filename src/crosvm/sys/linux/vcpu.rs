@@ -722,12 +722,23 @@ static PARK: [std::sync::atomic::AtomicBool; 8] =
 pub(super) fn idle_worker(
     mem: vm_memory::GuestMemory,
     ids: std::collections::BTreeMap<usize, (u32, u32)>,
+    dynamic: bool,
 ) -> std::sync::mpsc::Sender<()> {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        if rx.recv_timeout(Duration::from_secs(110)) != Err(mpsc::RecvTimeoutError::Timeout) {
+        use std::time::Instant;
+        let start = Instant::now();
+        if dynamic {
+            while !(1..8).all(|i| mem.read_obj_from_addr_volatile::<u64>(
+                vm_memory::GuestAddress(0xfee00050 + i * 4096)).ok() == Some(1)) {
+                if start.elapsed().as_secs() >= 180 || rx.recv_timeout(Duration::from_millis(250)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+            }
+        }
+        if rx.recv_timeout(Duration::from_secs(if dynamic { 10 } else { 110 })) != Err(mpsc::RecvTimeoutError::Timeout) {
             return;
         }
         // Match the 26100.4349 idle stub emitted by GZVM_IDLE_HINT firmware.
@@ -754,8 +765,43 @@ pub(super) fn idle_worker(
             return;
         }
         info!("GenieZone: 8 vCPU guest idle hints online");
+        let online = Instant::now();
+        let mut last_input = online;
+        let mut seen = 0;
+        let mut packed = None;
+        let mut next = online;
         let mut prev = [None; 8];
         while matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            if dynamic && Instant::now() >= next {
+                let now = Instant::now();
+                next = now + Duration::from_millis(100);
+                let count = devices::virtio::input::GZ_INPUT.load(Ordering::Relaxed);
+                if count != seen {
+                    last_input = now;
+                    seen = count;
+                }
+                let idle = online.elapsed().as_secs() >= 110 && last_input.elapsed().as_secs() >= 15;
+                if packed != Some(idle) {
+                    let mut changed = 0;
+                    for (&id, &(_, tid)) in &ids {
+                        let core = if idle { if id == 0 { 4 } else { 1 } } else { id };
+                        // SAFETY: core is 0..7, the mask is initialized and tid belongs to this VM.
+                        unsafe {
+                            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_SET(core, &mut mask);
+                            if libc::sched_setaffinity(tid as _, std::mem::size_of_val(&mask), &mask) == 0 {
+                                changed += 1;
+                            }
+                        }
+                    }
+                    info!("GZVM affinity idle={} applied={}", idle, changed);
+                    packed = Some(idle);
+                }
+            }
+            if start.elapsed().as_secs() < 110 {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             // A vCPU unparks us after its bounded wait. Never poll the guest
             // at a submillisecond rate while all eight are already parked.
             if PARK.iter().all(|p| p.load(Ordering::Acquire)) {

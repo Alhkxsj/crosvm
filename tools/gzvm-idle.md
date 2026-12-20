@@ -15,3 +15,19 @@ and timer deadlines may be delayed, especially under contention. Host
 scheduling can lengthen the wait. A wake from this policy is not S3 resume.
 Validate with desktop input, timing and workload measurements. The change
 does not implement a kernel fix or measure battery energy.
+
+## DroidVM dynamic placement
+
+The exact profile name "Windows ARM64 26100.4349 GZVM 8C 4GiB" opts in.
+The initial affinity is supplied by the profile. After acknowledgements from
+all seven APs and 10 seconds, verify the idle code and spread the vCPUs.
+After another 110 seconds and 15 seconds without virtio input, place vCPU 0
+on host CPU 4 and vCPUs 1–7 on host CPU 1. The input counter is shared only
+within a process. Use the unsandboxed DroidVM profile. Inspect the log for
+applied=8 on each transition. This requires permission to set affinity on
+all eight CPUs. Renaming the VM disables placement but retains idle hints.
+
+The Linux ARM64 lab used the same name, firmware and initial mapping with
+the launcher scheduler disabled. Three Windows menu cycles passed. A 20.21 s
+sample after the last repack used 1790 ticks at 100 Hz (88.6% of one core).
+This is not an Android display or APK import test.

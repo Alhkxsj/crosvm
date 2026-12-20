@@ -545,7 +545,14 @@ impl<T: EventSource> Worker<T> {
                     }
                     Token::InputEventsAvailable => match self.event_source.receive_events() {
                         Err(e) => error!("error receiving events: {}", e),
-                        Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
+                        Ok(count) => {
+                            #[cfg(feature = "geniezone")]
+                            if count > 0 {
+                                GZ_INPUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            let _ = count;
+                            eventq_needs_interrupt |= self.send_events();
+                        }
                     },
                     Token::Kill => {
                         let _ = kill_evt.wait();
@@ -1501,3 +1508,7 @@ mod tests {
         assert_eq!(default_config.axis_info, custom_config.axis_info);
     }
 }
+
+// DroidVM runs these virtio workers in the VMM process without a sandbox.
+#[cfg(feature = "geniezone")]
+pub static GZ_INPUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
