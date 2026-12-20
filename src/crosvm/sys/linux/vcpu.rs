@@ -516,6 +516,16 @@ where
 
         if interrupted_by_signal {
             vcpu.set_immediate_exit(false);
+            #[cfg(feature = "geniezone")]
+            if cpu_id < 8 && PARK[cpu_id].load(std::sync::atomic::Ordering::Relaxed) {
+                // A host kick ends GZVM_RUN. Bound the additional delay even
+                // if the guest timer or the sampling thread stops progressing.
+                std::thread::sleep(std::time::Duration::from_millis(12));
+                PARK[cpu_id].store(false, std::sync::atomic::Ordering::Release);
+                if let Some(worker) = IDLE_WORKER.get() {
+                    worker.unpark();
+                }
+            }
         }
 
         if let Err(e) = irq_chip.inject_interrupts(vcpu.as_vcpu()) {
@@ -699,4 +709,77 @@ pub fn kick_vcpu(
         let _ = handle.kill(SIGRTMIN() + 0);
     }
     irq_chip.kick_halted_vcpus();
+}
+
+#[cfg(feature = "geniezone")]
+static IDLE_WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+
+#[cfg(feature = "geniezone")]
+static PARK: [std::sync::atomic::AtomicBool; 8] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 8];
+
+#[cfg(feature = "geniezone")]
+pub(super) fn idle_worker(
+    mem: vm_memory::GuestMemory,
+    ids: std::collections::BTreeMap<usize, (u32, u32)>,
+) -> std::sync::mpsc::Sender<()> {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if rx.recv_timeout(Duration::from_secs(110)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return;
+        }
+        // Match the 26100.4349 idle stub emitted by GZVM_IDLE_HINT firmware.
+        // The counter slots share the existing CPU_ON handoff cache lines.
+        let signature = [
+            0xd53800a9u32,
+            0x92400929,
+            0xf0003dca,
+            0x9108814a,
+            0x8b09194a,
+            0xb940014b,
+            0x1100056b,
+            0xb900014b,
+            0xa9bc53f3,
+            0x17faab81,
+        ];
+        for (i, word) in signature.iter().enumerate() {
+            let addr = vm_memory::GuestAddress(0x100665e00 + i as u64 * 4);
+            if mem.read_obj_from_addr_volatile::<u32>(addr).ok() != Some(*word) {
+                return;
+            }
+        }
+        if IDLE_WORKER.set(std::thread::current()).is_err() {
+            return;
+        }
+        info!("GenieZone: 8 vCPU guest idle hints online");
+        let mut prev = [None; 8];
+        while matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            // A vCPU unparks us after its bounded wait. Never poll the guest
+            // at a submillisecond rate while all eight are already parked.
+            if PARK.iter().all(|p| p.load(Ordering::Acquire)) {
+                std::thread::park_timeout(Duration::from_millis(12));
+            } else {
+                std::thread::park_timeout(Duration::from_micros(250));
+            }
+            for (&id, &(pid, tid)) in &ids {
+                let addr = vm_memory::GuestAddress(0x100e20220 + 64 * id as u64);
+                let Ok(seq) = mem.read_obj_from_addr_volatile::<u32>(addr) else {
+                    continue;
+                };
+                let Some(old) = prev[id].replace(seq) else {
+                    continue;
+                };
+                if seq == old || PARK[id].swap(true, Ordering::Relaxed) {
+                    continue;
+                }
+                // SAFETY: pid/tid were supplied by our vCPU threads. Use the existing kick handler.
+                if unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIGRTMIN()) } != 0 {
+                    PARK[id].store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    tx
 }
