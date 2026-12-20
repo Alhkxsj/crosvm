@@ -33,3 +33,10 @@ The earlier Linux ARM64 lab used the original profile name, firmware and initial
 the launcher scheduler disabled. Three Windows menu cycles passed. A 20.21 s
 sample after the last repack used 1790 ticks at 100 Hz (88.6% of one core).
 This is not an Android display or APK import test.
+
+For an opt-in A/B test, GZVM_IDLE_AP_MS=24 requests a longer sleep for
+idle-hinted secondary CPUs only after all eight idle affinity changes
+succeed. Range 12..24 ms, default and invalid values use 12 ms. CPU 0
+and the active mapping keep 12 ms. A wake can still incur the remaining
+sleep and the placement sampling interval. Check guest clocks, background
+work and input latency before enabling this profile outside the lab.

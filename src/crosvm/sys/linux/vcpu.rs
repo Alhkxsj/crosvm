@@ -520,7 +520,12 @@ where
             if cpu_id < 8 && PARK[cpu_id].load(std::sync::atomic::Ordering::Relaxed) {
                 // A host kick ends GZVM_RUN. Bound the additional delay even
                 // if the guest timer or the sampling thread stops progressing.
-                std::thread::sleep(std::time::Duration::from_millis(12));
+                let wait_ms = if cpu_id == 0 {
+                    12
+                } else {
+                    AP_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                 PARK[cpu_id].store(false, std::sync::atomic::Ordering::Release);
                 if let Some(worker) = IDLE_WORKER.get() {
                     worker.unpark();
@@ -712,6 +717,9 @@ pub fn kick_vcpu(
 }
 
 #[cfg(feature = "geniezone")]
+static AP_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(12);
+
+#[cfg(feature = "geniezone")]
 static IDLE_WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
 
 #[cfg(feature = "geniezone")]
@@ -765,6 +773,13 @@ pub(super) fn idle_worker(
             return;
         }
         info!("GenieZone: 8 vCPU guest idle hints online");
+        // Longer AP delays are experimental. Only enter after all affinity
+        // updates succeed, and never delay the boot CPU beyond its usual wait.
+        let idle_ap_ms = std::env::var("GZVM_IDLE_AP_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|ms| (12..=24).contains(ms))
+            .unwrap_or(12);
         let online = Instant::now();
         let mut last_input = online;
         let mut seen = 0;
@@ -794,7 +809,9 @@ pub(super) fn idle_worker(
                             }
                         }
                     }
-                    info!("GZVM affinity idle={} applied={}", idle, changed);
+                    let delay = if idle && changed == 8 { idle_ap_ms } else { 12 };
+                    AP_WAIT_MS.store(delay, Ordering::Relaxed);
+                    info!("GZVM affinity idle={} applied={} ap_ms={}", idle, changed, delay);
                     packed = Some(idle);
                 }
             }
