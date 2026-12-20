@@ -1,0 +1,281 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -270,8 +270,6 @@
+ 
+ ## Enables the use of the GenieZone hypervisor
+ geniezone = ["devices/geniezone", "hypervisor/geniezone"]
+-# Opt-in local diagnostics, independent of the Cargo optimization profile.
+-gzvm-trace = ["geniezone", "devices/gzvm-trace"]
+ 
+ ## Enables the use of the Gunyah hypervisor
+ gunyah = ["devices/gunyah", "hypervisor/gunyah"]
+--- a/devices/Cargo.toml
++++ b/devices/Cargo.toml
+@@ -25,7 +25,6 @@
+ net = []
+ pvclock = []
+ geniezone = []
+-gzvm-trace = ["geniezone"]
+ usb = []
+ vaapi = ["cros-codecs/vaapi", "crc32fast"]
+ media = ["virtio-media"]
+--- a/devices/src/virtio/block/asynchronous.rs
++++ b/devices/src/virtio/block/asynchronous.rs
+@@ -819,8 +819,6 @@
+                     .checked_shl(u32::from(SECTOR_SHIFT))
+                     .ok_or(ExecuteError::OutOfRange)?;
+                 check_range(offset, data_len as u64, disk_size)?;
+-                #[cfg(feature = "gzvm-trace")]
+-                eprintln!("XNJ_READ {sector} {data_len}");
+                 let disk_image = &disk_state.disk_image;
+                 writer
+                     .write_all_from_at_fut(&**disk_image, data_len, offset)
+--- a/devices/src/virtio/input/mod.rs
++++ b/devices/src/virtio/input/mod.rs
+@@ -545,14 +545,7 @@
+                     }
+                     Token::InputEventsAvailable => match self.event_source.receive_events() {
+                         Err(e) => error!("error receiving events: {}", e),
+-                        Ok(count) => {
+-                            #[cfg(feature = "geniezone")]
+-                            if count > 0 {
+-                                GZ_INPUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-                            }
+-                            let _ = count;
+-                            eventq_needs_interrupt |= self.send_events();
+-                        }
++                        Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
+                     },
+                     Token::Kill => {
+                         let _ = kill_evt.wait();
+@@ -1508,7 +1501,3 @@
+         assert_eq!(default_config.axis_info, custom_config.axis_info);
+     }
+ }
+-
+-// DroidVM runs these virtio workers in the VMM process without a sandbox.
+-#[cfg(feature = "geniezone")]
+-pub static GZ_INPUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+--- a/devices/src/virtio/virtio_pci_device.rs
++++ b/devices/src/virtio/virtio_pci_device.rs
+@@ -923,10 +923,6 @@
+     }
+ 
+     fn write_bar(&mut self, bar_index: usize, offset: u64, data: &[u8]) {
+-        #[cfg(feature = "gzvm-trace")]
+-        if offset < 256 {
+-            eprintln!("XNJ_CFG {bar_index} {offset:x} {data:x?}");
+-        }
+         let was_suspended = self.is_device_suspended();
+         let driver_reset_write = bar_index == self.settings_bar
+             && offset == COMMON_CONFIG_BAR_OFFSET + 0x14
+--- a/src/crosvm/sys/linux/vcpu.rs
++++ b/src/crosvm/sys/linux/vcpu.rs
+@@ -516,21 +516,6 @@
+ 
+         if interrupted_by_signal {
+             vcpu.set_immediate_exit(false);
+-            #[cfg(feature = "geniezone")]
+-            if cpu_id < 8 && PARK[cpu_id].load(std::sync::atomic::Ordering::Relaxed) {
+-                // A host kick ends GZVM_RUN. Bound the additional delay even
+-                // if the guest timer or the sampling thread stops progressing.
+-                let wait_ms = if cpu_id == 0 {
+-                    12
+-                } else {
+-                    AP_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed)
+-                };
+-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+-                PARK[cpu_id].store(false, std::sync::atomic::Ordering::Release);
+-                if let Some(worker) = IDLE_WORKER.get() {
+-                    worker.unpark();
+-                }
+-            }
+         }
+ 
+         if let Err(e) = irq_chip.inject_interrupts(vcpu.as_vcpu()) {
+@@ -715,134 +700,3 @@
+     }
+     irq_chip.kick_halted_vcpus();
+ }
+-
+-#[cfg(feature = "geniezone")]
+-static AP_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(12);
+-
+-#[cfg(feature = "geniezone")]
+-static IDLE_WORKER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+-
+-#[cfg(feature = "geniezone")]
+-static PARK: [std::sync::atomic::AtomicBool; 8] =
+-    [const { std::sync::atomic::AtomicBool::new(false) }; 8];
+-
+-#[cfg(feature = "geniezone")]
+-pub(super) fn idle_worker(
+-    mem: vm_memory::GuestMemory,
+-    ids: std::collections::BTreeMap<usize, (u32, u32)>,
+-    dynamic: bool,
+-) -> std::sync::mpsc::Sender<()> {
+-    use std::sync::atomic::Ordering;
+-    use std::time::Duration;
+-    let (tx, rx) = std::sync::mpsc::channel();
+-    std::thread::spawn(move || {
+-        use std::time::Instant;
+-        let start = Instant::now();
+-        if dynamic {
+-            while !(1..8).all(|i| mem.read_obj_from_addr_volatile::<u64>(
+-                vm_memory::GuestAddress(0xfee00050 + i * 4096)).ok() == Some(1)) {
+-                if start.elapsed().as_secs() >= 180 || rx.recv_timeout(Duration::from_millis(250)) != Err(mpsc::RecvTimeoutError::Timeout) {
+-                    return;
+-                }
+-            }
+-        }
+-        if rx.recv_timeout(Duration::from_secs(if dynamic { 10 } else { 110 })) != Err(mpsc::RecvTimeoutError::Timeout) {
+-            return;
+-        }
+-        // Match the 26100.4349 idle stub emitted by GZVM_IDLE_HINT firmware.
+-        // The counter slots share the existing CPU_ON handoff cache lines.
+-        let signature = [
+-            0xd53800a9u32,
+-            0x92400929,
+-            0xf0003dca,
+-            0x9108814a,
+-            0x8b09194a,
+-            0xb940014b,
+-            0x1100056b,
+-            0xb900014b,
+-            0xa9bc53f3,
+-            0x17faab81,
+-        ];
+-        for (i, word) in signature.iter().enumerate() {
+-            let addr = vm_memory::GuestAddress(0x100665e00 + i as u64 * 4);
+-            if mem.read_obj_from_addr_volatile::<u32>(addr).ok() != Some(*word) {
+-                return;
+-            }
+-        }
+-        if IDLE_WORKER.set(std::thread::current()).is_err() {
+-            return;
+-        }
+-        info!("GenieZone: 8 vCPU guest idle hints online");
+-        // Longer AP delays are experimental. Only enter after all affinity
+-        // updates succeed, and never delay the boot CPU beyond its usual wait.
+-        let idle_ap_ms = std::env::var("GZVM_IDLE_AP_MS")
+-            .ok()
+-            .and_then(|v| v.parse::<u64>().ok())
+-            .filter(|ms| (12..=24).contains(ms))
+-            .unwrap_or(12);
+-        let online = Instant::now();
+-        let mut last_input = online;
+-        let mut seen = 0;
+-        let mut packed = None;
+-        let mut next = online;
+-        let mut prev = [None; 8];
+-        while matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+-            if dynamic && Instant::now() >= next {
+-                let now = Instant::now();
+-                next = now + Duration::from_millis(100);
+-                let count = devices::virtio::input::GZ_INPUT.load(Ordering::Relaxed);
+-                if count != seen {
+-                    last_input = now;
+-                    seen = count;
+-                }
+-                let idle = online.elapsed().as_secs() >= 110 && last_input.elapsed().as_secs() >= 15;
+-                if packed != Some(idle) {
+-                    let mut changed = 0;
+-                    for (&id, &(_, tid)) in &ids {
+-                        let core = if idle { if id == 0 { 4 } else { 1 } } else { id };
+-                        // SAFETY: core is 0..7, the mask is initialized and tid belongs to this VM.
+-                        unsafe {
+-                            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+-                            libc::CPU_SET(core, &mut mask);
+-                            if libc::sched_setaffinity(tid as _, std::mem::size_of_val(&mask), &mask) == 0 {
+-                                changed += 1;
+-                            }
+-                        }
+-                    }
+-                    let delay = if idle && changed == 8 { idle_ap_ms } else { 12 };
+-                    AP_WAIT_MS.store(delay, Ordering::Relaxed);
+-                    info!("GZVM affinity idle={} applied={} ap_ms={}", idle, changed, delay);
+-                    packed = Some(idle);
+-                }
+-            }
+-            if start.elapsed().as_secs() < 110 {
+-                std::thread::sleep(Duration::from_millis(100));
+-                continue;
+-            }
+-            // A vCPU unparks us after its bounded wait. Never poll the guest
+-            // at a submillisecond rate while all eight are already parked.
+-            if PARK.iter().all(|p| p.load(Ordering::Acquire)) {
+-                std::thread::park_timeout(Duration::from_millis(12));
+-            } else {
+-                std::thread::park_timeout(Duration::from_micros(250));
+-            }
+-            for (&id, &(pid, tid)) in &ids {
+-                let addr = vm_memory::GuestAddress(0x100e20220 + 64 * id as u64);
+-                let Ok(seq) = mem.read_obj_from_addr_volatile::<u32>(addr) else {
+-                    continue;
+-                };
+-                let Some(old) = prev[id].replace(seq) else {
+-                    continue;
+-                };
+-                if seq == old || PARK[id].swap(true, Ordering::Relaxed) {
+-                    continue;
+-                }
+-                // SAFETY: pid/tid were supplied by our vCPU threads. Use the existing kick handler.
+-                if unsafe { libc::syscall(libc::SYS_tgkill, pid, tid, SIGRTMIN()) } != 0 {
+-                    PARK[id].store(false, Ordering::Relaxed);
+-                }
+-            }
+-        }
+-    });
+-    tx
+-}
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -4534,33 +4534,6 @@
+         }
+     };
+ 
+-    // Optional 720p bring-up snapshots. Never overwrite files in the VM directory.
+-    #[cfg(all(target_arch = "aarch64", feature = "gzvm-trace"))]
+-    if std::env::var("XNJ_TEST_DISPLAY").as_deref() == Ok("1") {
+-        use vm_memory::MemoryRegionPurpose;
+-        const SIZE: usize = 1280 * 720 * 4;
+-        let mem = linux.vm.get_memory().clone();
+-        let addr = mem
+-            .regions()
+-            .find(|r| {
+-                r.options.purpose == MemoryRegionPurpose::SharedFramebuffer && r.size >= SIZE
+-            })
+-            .map(|r| r.guest_addr);
+-        if let Some(addr) = addr {
+-            std::thread::spawn(move || {
+-                let mut pixels = vec![0u8; SIZE];
+-                for i in 0..8 {
+-                    std::thread::sleep(std::time::Duration::from_secs(5));
+-                    if mem.read_exact_at_addr(&mut pixels, addr).is_err() {
+-                        break;
+-                    }
+-                    if let Ok(mut out) = std::fs::File::create_new(format!("display-{i}.bgra")) {
+-                        let _ = std::io::Write::write_all(&mut out, &pixels);
+-                    }
+-                }
+-            });
+-        }
+-    }
+     // If simplefb and a display backend are configured, spawn a bridge thread that polls guest
+     // memory and pushes frames to that display -- VNC, or the Android Surface from the display
+     // service when one is configured (the bridge itself is backend-agnostic).
+@@ -4962,14 +4935,6 @@
+         }
+     }
+ 
+-    #[cfg(all(feature = "geniezone", target_arch = "aarch64"))]
+-    let _idle = (matches!(cfg.hypervisor.as_ref(), Some(HypervisorKind::Geniezone { .. }))
+-        && cfg.memory == Some(4096)
+-        && vcpus_pid_tid.keys().copied().eq(0..8)
+-        && std::env::var_os("GZVM_IDLE_HINT").as_deref() != Some(std::ffi::OsStr::new("0")))
+-    .then(|| vcpu::idle_worker(linux.vm.get_memory().clone(), vcpus_pid_tid.clone(),
+-        std::env::var_os("GZVM_PHONE_PLACEMENT")
+-            .is_some_and(|value| value == "1")));
+     #[cfg(feature = "gdb")]
+     // Spawn GDB thread.
+     if let Some((gdb_port_num, gdb_control_tube, from_vcpu_channel)) = gdb {

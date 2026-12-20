@@ -1,0 +1,50 @@
+--- a/devices/src/virtio/block/asynchronous.rs
++++ b/devices/src/virtio/block/asynchronous.rs
+@@ -819,6 +819,7 @@
+                     .checked_shl(u32::from(SECTOR_SHIFT))
+                     .ok_or(ExecuteError::OutOfRange)?;
+                 check_range(offset, data_len as u64, disk_size)?;
++        eprintln!("XNJ_READ {} {}",sector,data_len);
+                 let disk_image = &disk_state.disk_image;
+                 writer
+                     .write_all_from_at_fut(&**disk_image, data_len, offset)
+--- a/devices/src/virtio/virtio_pci_device.rs
++++ b/devices/src/virtio/virtio_pci_device.rs
+@@ -923,6 +923,7 @@
+     }
+ 
+     fn write_bar(&mut self, bar_index: usize, offset: u64, data: &[u8]) {
++        if offset < 256 { eprintln!("XNJ_CFG {bar_index} {offset:x} {data:x?}"); }
+         let was_suspended = self.is_device_suspended();
+         let driver_reset_write = bar_index == self.settings_bar
+             && offset == COMMON_CONFIG_BAR_OFFSET + 0x14
+--- a/src/crosvm/sys/linux.rs
++++ b/src/crosvm/sys/linux.rs
+@@ -4534,6 +4534,27 @@
+         }
+     };
+ 
++    // Temporary bring-up probe. Capture only the test VM's configured display.
++    #[cfg(target_arch = "aarch64")]
++    if std::env::var("XNJ_TEST_DISPLAY").as_deref() == Ok("1") {
++        let mem = linux.vm.get_memory().clone();
++        if let Some(region) = mem.regions().find(|r| r.options.purpose == vm_memory::MemoryRegionPurpose::SharedFramebuffer) {
++            let addr = region.guest_addr;
++            let clone = mem.clone();
++            if region.size >= 1280 * 720 * 4 {
++                std::thread::spawn(move || {
++                    let mut pixels = vec![0u8; 1280 * 720 * 4];
++                    for i in 1..=300 {
++                        std::thread::sleep(std::time::Duration::from_secs(5));
++                        if clone.read_exact_at_addr(&mut pixels, addr).is_err() { break; }
++                        if let Ok(mut out) = std::fs::File::create(format!("display-{}.bgra",i%8)) {
++                            let _ = std::io::Write::write_all(&mut out, &pixels);
++                        }
++                    }
++                });
++            }
++        };
++    }
+     // If simplefb and a display backend are configured, spawn a bridge thread that polls guest
+     // memory and pushes frames to that display -- VNC, or the Android Surface from the display
+     // service when one is configured (the bridge itself is backend-agnostic).
