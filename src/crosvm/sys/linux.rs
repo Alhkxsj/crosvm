@@ -4968,7 +4968,8 @@ fn run_control<V: VmArch + 'static, Vcpu: VcpuArch + 'static>(
         && vcpus_pid_tid.keys().copied().eq(0..8)
         && std::env::var_os("GZVM_IDLE_HINT").as_deref() != Some(std::ffi::OsStr::new("0")))
     .then(|| vcpu::idle_worker(linux.vm.get_memory().clone(), vcpus_pid_tid.clone(),
-        cfg.name.as_deref() == Some("Windows ARM64 26100.4349 GZVM 8C 4GiB")));
+        std::env::var_os("GZVM_PHONE_PLACEMENT")
+            .is_some_and(|value| value == "1")));
     #[cfg(feature = "gdb")]
     // Spawn GDB thread.
     if let Some((gdb_port_num, gdb_control_tube, from_vcpu_channel)) = gdb {

@@ -18,16 +18,18 @@ does not implement a kernel fix or measure battery energy.
 
 ## DroidVM dynamic placement
 
-The exact profile name "Windows ARM64 26100.4349 GZVM 8C 4GiB" opts in.
+Set GZVM_PHONE_PLACEMENT=1 to opt in. The patched DroidVM daemon
+translates gzvm_phone_placement=true for an 8-vCPU 4096 MiB GenieZone VM.
+Upgrade the daemon and crosvm together. Older daemons ignore the new key.
 The initial affinity is supplied by the profile. After acknowledgements from
 all seven APs and 10 seconds, verify the idle code and spread the vCPUs.
 After another 110 seconds and 15 seconds without virtio input, place vCPU 0
 on host CPU 4 and vCPUs 1–7 on host CPU 1. The input counter is shared only
 within a process. Use the unsandboxed DroidVM profile. Inspect the log for
 applied=8 on each transition. This requires permission to set affinity on
-all eight CPUs. Renaming the VM disables placement but retains idle hints.
+all eight CPUs. The VM name has no effect on placement.
 
-The Linux ARM64 lab used the same name, firmware and initial mapping with
+The earlier Linux ARM64 lab used the original profile name, firmware and initial mapping with
 the launcher scheduler disabled. Three Windows menu cycles passed. A 20.21 s
 sample after the last repack used 1790 ticks at 100 Hz (88.6% of one core).
 This is not an Android display or APK import test.
